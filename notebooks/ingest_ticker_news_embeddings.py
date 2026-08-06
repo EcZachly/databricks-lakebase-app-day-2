@@ -30,7 +30,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -q sentence-transformers trafilatura requests
+# MAGIC %pip install -q sentence-transformers trafilatura requests psycopg2-binary
 
 # COMMAND ----------
 
@@ -203,8 +203,8 @@ import time
 from datetime import datetime
 
 import requests
-from pyspark.sql.functions import col, current_timestamp, lit
-from pyspark.sql.types import StringType, StructField, StructType
+from pyspark.sql.functions import col, current_timestamp, lit, to_json
+from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 
 
 def get_massive_api_key() -> str:
@@ -257,7 +257,7 @@ def sync_news_to_spark(ticker: str, articles: list[dict]):
                 "author": article.get("author"),
                 "article_url": article.get("article_url"),
                 "publisher_name": publisher.get("name"),
-                "keywords": _json.dumps(article.get("keywords", [])),
+                "keywords": article.get("keywords", []),
                 "sentiment": sentiment,
                 "sentiment_reasoning": sentiment_reasoning,
                 "published_utc": article.get("published_utc"),
@@ -268,8 +268,27 @@ def sync_news_to_spark(ticker: str, articles: list[dict]):
     if not rows:
         return 0
 
-    # Create DataFrame from API response
-    new_df = spark.createDataFrame(rows).withColumn("synced_at", current_timestamp())
+    # Define explicit schema for DataFrame (needed for complex types)
+    news_schema = StructType([
+        StructField("id", StringType(), False),
+        StructField("ticker", StringType(), False),
+        StructField("title", StringType(), True),
+        StructField("description", StringType(), True),
+        StructField("author", StringType(), True),
+        StructField("article_url", StringType(), True),
+        StructField("publisher_name", StringType(), True),
+        StructField("keywords", ArrayType(StringType()), True),
+        StructField("sentiment", StringType(), True),
+        StructField("sentiment_reasoning", StringType(), True),
+        StructField("published_utc", StringType(), True),
+        StructField("payload", StringType(), True),
+    ])
+    
+    # Create DataFrame with explicit schema
+    new_df = spark.createDataFrame(rows, schema=news_schema).withColumn("synced_at", current_timestamp())
+    
+    # Convert keywords array to JSON string for JSONB column
+    new_df = new_df.withColumn("keywords", to_json(col("keywords")))
 
     # Read existing article IDs to avoid duplicates
     try:
@@ -284,12 +303,50 @@ def sync_news_to_spark(ticker: str, articles: list[dict]):
         # Table might be empty or not exist yet - that's fine, write all rows
         pass
 
-    # Write new records
-    if new_df.count() > 0:
-        new_df.write.jdbc(
-            url=jdbc_url, table=NEWS_TABLE_NAME, mode="append", properties=jdbc_properties
-        )
-        return new_df.count()
+    # Write new records using foreachPartition with psycopg2
+    # This allows us to use explicit ::jsonb casts for JSONB columns
+    row_count = new_df.count()
+    if row_count > 0:
+        def write_partition(partition):
+            """Write partition rows using psycopg2 with explicit JSONB casts."""
+            import psycopg2
+            
+            # Connect using psycopg2
+            conn = psycopg2.connect(
+                host=parsed.hostname,
+                port=parsed.port or 5432,
+                database=parsed.path.lstrip("/"),
+                user=jdbc_properties["user"],
+                password=jdbc_properties["password"],
+                sslmode="require"
+            )
+            cursor = conn.cursor()
+            
+            try:
+                for row in partition:
+                    # Use explicit ::jsonb casts for JSONB columns
+                    cursor.execute(
+                        f"""
+                        INSERT INTO {NEWS_TABLE_NAME} 
+                        (id, ticker, title, description, author, article_url, publisher_name, 
+                         keywords, sentiment, sentiment_reasoning, published_utc, payload, synced_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (
+                            row.id, row.ticker, row.title, row.description, row.author,
+                            row.article_url, row.publisher_name, row.keywords,
+                            row.sentiment, row.sentiment_reasoning, row.published_utc,
+                            row.payload, row.synced_at
+                        )
+                    )
+                conn.commit()
+            finally:
+                cursor.close()
+                conn.close()
+        
+        new_df.foreachPartition(write_partition)
+        return row_count
     return 0
 
 
@@ -362,6 +419,7 @@ display(news_df.limit(5))
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 15
 from typing import Iterator
 
 import pandas as pd
@@ -377,13 +435,30 @@ embeddings_schema = StructType(
     ]
 )
 
+# Pre-download the model on the driver so workers can load from cache
+import os
+os.environ["HF_HOME"] = "/tmp/huggingface_cache"
+os.environ["TRANSFORMERS_CACHE"] = "/tmp/huggingface_cache"
+os.environ["HF_HUB_CACHE"] = "/tmp/huggingface_cache"
+
+from sentence_transformers import SentenceTransformer
+print(f"Pre-downloading model {EMBEDDING_MODEL_NAME} on driver...")
+_model = SentenceTransformer(EMBEDDING_MODEL_NAME, cache_folder="/tmp/huggingface_cache")
+print(f"Model cached successfully at /tmp/huggingface_cache")
+
 
 def embed_partitions(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
     """Runs once per Spark partition/task: load the model once, then embed
     every batch of rows handed to this partition."""
+    import os
     from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+    # Set cache to writable location before loading
+    os.environ["HF_HOME"] = "/tmp/huggingface_cache"
+    os.environ["TRANSFORMERS_CACHE"] = "/tmp/huggingface_cache"
+    os.environ["HF_HUB_CACHE"] = "/tmp/huggingface_cache"
+
+    model = SentenceTransformer(EMBEDDING_MODEL_NAME, cache_folder="/tmp/huggingface_cache")
 
     for batch in iterator:
         vectors = model.encode(batch["embedding_text"].tolist(), show_progress_bar=False)
@@ -430,12 +505,14 @@ print("\nRun sql/02_setup_embeddings_table.sql in your Lakebase database before 
 
 # COMMAND ----------
 
-from pyspark.sql.functions import current_timestamp, expr, lit
+from pyspark.sql.functions import current_timestamp, expr, lit, to_timestamp
 from pyspark.sql.types import DoubleType
 
-# Add model_name and embedded_at columns
+# Add model_name and embedded_at columns, and cast published_utc to timestamp
 embeddings_with_meta = embeddings_df.withColumn("model_name", lit(EMBEDDING_MODEL_NAME)).withColumn(
     "embedded_at", current_timestamp()
+).withColumn(
+    "published_utc", to_timestamp("published_utc")
 )
 
 # Convert embedding array from ArrayType(FloatType) to ArrayType(DoubleType)
@@ -465,9 +542,17 @@ if embedding_count > 0:
     #   UPDATE ticker_news_embeddings 
     #   SET embedding = embedding::vector 
     #   WHERE embedding IS NOT NULL;
-    new_embeddings.write.jdbc(
-        url=jdbc_url, table=EMBEDDINGS_TABLE_NAME, mode="append", properties=jdbc_properties
-    )
+    # Serverless requires host/port/database options instead of url/driver/sslmode
+    new_embeddings.write \
+        .format("postgresql") \
+        .option("host", parsed.hostname) \
+        .option("port", parsed.port or 5432) \
+        .option("database", parsed.path.lstrip("/")) \
+        .option("dbtable", EMBEDDINGS_TABLE_NAME) \
+        .option("user", jdbc_properties["user"]) \
+        .option("password", jdbc_properties["password"]) \
+        .mode("append") \
+        .save()
     print(f"Wrote {embedding_count} new embeddings to {EMBEDDINGS_TABLE_NAME}")
     print("\nIMPORTANT: Run this SQL in your Lakebase database to cast arrays to vectors:")
     print(f"  UPDATE {EMBEDDINGS_TABLE_NAME} SET embedding = embedding::vector;")
@@ -564,6 +649,7 @@ display(chunks_df.limit(5))
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 23
 chunk_embeddings_schema = StructType(
     [
         StructField("article_id", StringType(), False),
@@ -578,9 +664,15 @@ chunk_embeddings_schema = StructType(
 def embed_chunk_partitions(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
     """Runs once per Spark partition: load the model once, then embed
     every batch of chunks handed to this partition."""
+    import os
     from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+    # Set cache to writable location before loading
+    os.environ["HF_HOME"] = "/tmp/huggingface_cache"
+    os.environ["TRANSFORMERS_CACHE"] = "/tmp/huggingface_cache"
+    os.environ["HF_HUB_CACHE"] = "/tmp/huggingface_cache"
+
+    model = SentenceTransformer(EMBEDDING_MODEL_NAME, cache_folder="/tmp/huggingface_cache")
 
     for batch in iterator:
         vectors = model.encode(batch["chunk_text"].tolist(), show_progress_bar=False)
@@ -657,9 +749,17 @@ if chunk_count > 0:
     #   UPDATE ticker_news_chunk_embeddings 
     #   SET embedding = embedding::vector 
     #   WHERE embedding IS NOT NULL;
-    new_chunk_embeddings.write.jdbc(
-        url=jdbc_url, table=CHUNK_EMBEDDINGS_TABLE_NAME, mode="append", properties=jdbc_properties
-    )
+    # Serverless requires host/port/database options instead of url/driver/sslmode
+    new_chunk_embeddings.write \
+        .format("postgresql") \
+        .option("host", parsed.hostname) \
+        .option("port", parsed.port or 5432) \
+        .option("database", parsed.path.lstrip("/")) \
+        .option("dbtable", CHUNK_EMBEDDINGS_TABLE_NAME) \
+        .option("user", jdbc_properties["user"]) \
+        .option("password", jdbc_properties["password"]) \
+        .mode("append") \
+        .save()
     print(f"Wrote {chunk_count} new chunk embeddings to {CHUNK_EMBEDDINGS_TABLE_NAME}")
     print("\nIMPORTANT: Run this SQL in your Lakebase database to cast arrays to vectors:")
     print(f"  UPDATE {CHUNK_EMBEDDINGS_TABLE_NAME} SET embedding = embedding::vector;")
