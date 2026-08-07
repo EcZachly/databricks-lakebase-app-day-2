@@ -38,6 +38,67 @@ def get_connection():
         conn.close()
 
 
+def ensure_weather_tables() -> None:
+    """Create the weather document and vector-embedding schema if needed."""
+    statements = [
+        "CREATE EXTENSION IF NOT EXISTS vector",
+        """
+        CREATE TABLE IF NOT EXISTS weather_documents (
+            id TEXT PRIMARY KEY,
+            location TEXT NOT NULL,
+            source_type TEXT NOT NULL
+                CHECK (source_type IN ('alert', 'forecast')),
+            headline TEXT NOT NULL,
+            narrative_text TEXT NOT NULL,
+            issued_at TIMESTAMPTZ,
+            effective_at TIMESTAMPTZ,
+            payload JSONB NOT NULL,
+            synced_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS weather_embeddings (
+            id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL
+                REFERENCES weather_documents(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+            chunk_text TEXT NOT NULL,
+            embedding vector(384) NOT NULL,
+            model_name TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE (document_id, chunk_index, model_name)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_weather_documents_location
+        ON weather_documents (location)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_weather_documents_source_type
+        ON weather_documents (source_type)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_weather_embeddings_document_id
+        ON weather_embeddings (document_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_weather_embeddings_hnsw
+        ON weather_embeddings
+        USING hnsw (embedding vector_cosine_ops)
+        """,
+    ]
+
+    with get_connection() as conn:
+        try:
+            with conn.cursor() as cur:
+                for statement in statements:
+                    cur.execute(statement)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def get_engine():
     """Return a SQLAlchemy engine for Lakebase."""
     return create_engine(_lakebase_url())
