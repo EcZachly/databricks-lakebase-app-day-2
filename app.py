@@ -19,6 +19,7 @@ from flask import Flask, jsonify, render_template, request
 
 import lakebase
 from massive_client import MassiveClient
+from weather_client import WeatherClient
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("massive-app")
@@ -29,6 +30,7 @@ _w = WorkspaceClient()
 TABLE_NAME = os.environ.get("MASSIVE_TABLE_NAME", "massive_records")
 WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "watchlist")
 NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "ticker_news_documents")
+WEATHER_DOCUMENTS_TABLE = os.environ.get("WEATHER_DOCUMENTS_TABLE", "weather_documents")
 
 # Tickers to fetch news for by default (comma-separated), e.g. "AAPL,MSFT,GOOGL"
 DEFAULT_NEWS_TICKERS = [
@@ -202,6 +204,57 @@ def sync_news_from_massive():
         total += _upsert_news_batch(ticker, articles)
 
     return jsonify({"synced": total, "tickers": tickers})
+
+
+
+@app.route("/weather/sync", methods=["POST"])
+def sync_weather():
+    """Harvest NWS alerts and forecasts and upsert normalized documents.
+
+    Body: {"locations": ["Chicago, IL", "Austin, TX"], "limit": 50}
+    """
+    if not request.is_json:
+        return jsonify({"error": "Request body must be JSON"}), 400
+
+    body = request.get_json(silent=True) or {}
+    locations = body.get("locations")
+    if not isinstance(locations, list) or not locations:
+        return jsonify({"error": "locations must be a non-empty list"}), 400
+
+    locations = [
+        location.strip()
+        for location in locations
+        if isinstance(location, str) and location.strip()
+    ]
+    if not locations:
+        return jsonify({"error": "locations must contain non-empty strings"}), 400
+    if len(locations) > 20:
+        return jsonify({"error": "A maximum of 20 locations is allowed per request"}), 400
+
+    try:
+        limit = max(1, min(int(body.get("limit", 50)), 100))
+    except (TypeError, ValueError):
+        return jsonify({"error": "limit must be an integer"}), 400
+
+    lakebase.ensure_weather_tables()
+    client = WeatherClient()
+    total = 0
+    errors = []
+
+    for location in locations:
+        try:
+            documents = client.fetch_documents(location, limit=limit)
+            total += _upsert_weather_batch(documents)
+        except (ValueError, requests.RequestException) as exc:
+            logger.warning("Weather sync failed for %s: %s", location, exc)
+            errors.append({"location": location, "error": str(exc)})
+
+    response = {
+        "synced": total,
+        "locations": locations,
+        "errors": errors,
+    }
+    return jsonify(response), 200 if total or not errors else 502
 
 
 @app.route("/watchlist", methods=["GET"])
@@ -404,6 +457,49 @@ def _upsert_news_batch(ticker: str, articles: list[dict]) -> int:
                 count += 1
             conn.commit()
     return count
+
+
+
+def _upsert_weather_batch(documents: list[dict]) -> int:
+    """Upsert normalized weather documents without creating duplicates."""
+    import json as _json
+
+    if not documents:
+        return 0
+
+    with lakebase.get_connection() as conn:
+        with conn.cursor() as cur:
+            for document in documents:
+                cur.execute(
+                    f"""
+                    INSERT INTO {WEATHER_DOCUMENTS_TABLE} (
+                        id, location, source_type, headline, narrative_text,
+                        issued_at, effective_at, payload, synced_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (id) DO UPDATE
+                        SET location = EXCLUDED.location,
+                            source_type = EXCLUDED.source_type,
+                            headline = EXCLUDED.headline,
+                            narrative_text = EXCLUDED.narrative_text,
+                            issued_at = EXCLUDED.issued_at,
+                            effective_at = EXCLUDED.effective_at,
+                            payload = EXCLUDED.payload,
+                            synced_at = EXCLUDED.synced_at
+                    """,
+                    (
+                        document["id"],
+                        document["location"],
+                        document["source_type"],
+                        document["headline"],
+                        document["narrative_text"],
+                        document.get("issued_at"),
+                        document.get("effective_at"),
+                        _json.dumps(document["payload"]),
+                    ),
+                )
+        conn.commit()
+    return len(documents)
 
 
 if __name__ == '__main__':
