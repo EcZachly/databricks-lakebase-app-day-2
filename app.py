@@ -16,9 +16,11 @@ import re
 import requests
 from databricks.sdk import WorkspaceClient
 from flask import Flask, jsonify, render_template, request
+from sentence_transformers import SentenceTransformer
 
 import lakebase
 from massive_client import MassiveClient
+from weather_client import WeatherClient
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("massive-app")
@@ -29,6 +31,19 @@ _w = WorkspaceClient()
 TABLE_NAME = os.environ.get("MASSIVE_TABLE_NAME", "massive_records")
 WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "watchlist")
 NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "ticker_news_documents")
+EMBEDDINGS_TABLE_NAME = os.environ.get("EMBEDDINGS_TABLE_NAME", "weather_news_embeddings")
+EMBEDDING_MODEL_NAME = os.environ.get("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+
+# Initialize the embedding model (lazy load on first use)
+_embedding_model = None
+
+def get_embedding_model():
+    """Lazy-load the sentence transformer model on first use."""
+    global _embedding_model
+    if _embedding_model is None:
+        logger.info(f"Loading embedding model: {EMBEDDING_MODEL_NAME}")
+        _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+    return _embedding_model
 
 # Tickers to fetch news for by default (comma-separated), e.g. "AAPL,MSFT,GOOGL"
 DEFAULT_NEWS_TICKERS = [
@@ -41,6 +56,9 @@ DEFAULT_NEWS_TICKERS = [
 # ".X" or ".XX" share-class suffix (e.g. "BRK.B"). This rejects obviously
 # malformed input before we even call the Massive API.
 _TICKER_RE = re.compile(r"^[A-Z]{1,10}(\.[A-Z]{1,2})?$")
+# Basic location(latitude,longitude) check: 32.949142,-112.729736. This rejects obviously
+# malformed input before we even call the National Geographic Service API.
+_LOCATION_RE = re.compile(r"^{1,10}($")
 
 
 def ensure_table():
@@ -203,6 +221,30 @@ def sync_news_from_massive():
 
     return jsonify({"synced": total, "tickers": tickers})
 
+@app.route("/weather/sync", methods=["POST"])
+def sync_news_from_nws():
+    """
+    Pull recent news articles for a set of locations from National Weather Service (NWS)  (ONE API
+    call per latitute and longitude, via WeatherClient.get_forecast) and upsert them into the
+    weather_news_documents table in Lakebase.
+
+    Body (optional JSON): {"locations": ["Chicago", "Austin"], "limit": 50}
+    """
+    ensure_news_table()
+    client = WeatherClient()
+
+    body = request.json if request.is_json else {}
+    locations = body.get("locations") 
+    limit = int(body.get("limit", 50))
+
+    total = 0
+    for location in locations:
+        if not _LOCATION_RE.match(location.get("latitude")) or not _LOCATION_RE.match(location.get("longitude")):
+            continue
+        articles = client.get_points(location.get("latitude"), location.get("longitude"))
+        total += _upsert_news_batch(location, articles)
+
+    return jsonify({"synced": total, "locations": locations})
 
 @app.route("/watchlist", methods=["GET"])
 def get_watchlist():
@@ -284,6 +326,60 @@ def delete_from_watchlist(symbol: str):
         return jsonify({"error": f"{symbol} is not on your watchlist"}), 404
 
     return jsonify({"symbol": symbol, "email": email, "deleted": True})
+
+@app.route("weather/search", methods=["POST"])
+def vector_search():
+    """
+    Perform vector similarity search against weather news embeddings.
+    
+    Expects JSON body: {"query": "<search prompt>", "limit": 5}
+    Returns the top N most similar documents from the embeddings table.
+    """
+    if not request.is_json:
+        return jsonify({"error": "Request must be JSON"}), 400
+    
+    query = request.json.get("query", "").strip()
+    limit = int(request.json.get("limit", 5))
+    
+    if not query:
+        return jsonify({"error": "Query cannot be empty"}), 400
+    
+    if limit < 1 or limit > 50:
+        return jsonify({"error": "Limit must be between 1 and 50"}), 400
+    
+    try:
+        # Compute embedding for the query
+        model = get_embedding_model()
+        query_embedding = model.encode(query).tolist()
+        
+        # Perform vector similarity search using pgvector's <=> operator (L2 distance)
+        # Note: smaller distance = more similar
+        sql = f"""
+            SELECT 
+                e.id,
+                e.headline,
+                e.location,
+                e.effective_at,
+                e.embedding <=> %s::vector AS distance
+            FROM {EMBEDDINGS_TABLE_NAME} e
+            ORDER BY e.embedding <=> %s::vector
+            LIMIT %s
+        """
+        
+        # Convert embedding list to pgvector format: '[1.0, 2.0, 3.0]'
+        embedding_str = "[" + ",".join(str(x) for x in query_embedding) + "]"
+        
+        results = lakebase.run_query(sql, (embedding_str, embedding_str, limit))
+        
+        return jsonify({
+            "query": query,
+            "results": results,
+            "count": len(results)
+        })
+        
+    except Exception as e:
+        logger.exception("Vector search failed")
+        return jsonify({"error": str(e)}), 500
 
 
 def _extract_latest_price(data: dict) -> float | None:

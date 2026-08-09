@@ -139,13 +139,97 @@
     }
     .delete-btn:hover { background: var(--danger); color: #fff; }
     .delete-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    
+    .search-results {
+      margin-top: 16px;
+    }
+    
+    .result-item {
+      padding: 16px;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fafbfe;
+      transition: box-shadow 0.15s ease;
+    }
+    
+    .result-item:hover {
+      box-shadow: 0 2px 6px rgba(16, 24, 40, 0.08);
+    }
+    
+    .result-title {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 8px;
+      line-height: 1.4;
+    }
+    
+    .result-meta {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    
+    .result-description {
+      font-size: 14px;
+      color: var(--text);
+      line-height: 1.6;
+      margin-bottom: 8px;
+    }
+    
+    .result-distance {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: "Courier New", monospace;
+    }
+    
+    .result-link {
+      display: inline-block;
+      margin-top: 8px;
+      font-size: 13px;
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    
+    .result-link:hover {
+      text-decoration: underline;
+    }
+    
+    .no-results {
+      color: var(--muted);
+      text-align: center;
+      padding: 24px;
+      font-size: 14px;
+    }
   </style>
 </head>
 <body>
-  <h1>Stock Watchlist</h1>
-  <p class="hint">Enter a single ticker symbol. This sends exactly ONE call to the Massive API to fetch the latest price, then adds it to your watchlist.</p>
+  <h1>Stock Watchlist & News Search</h1>
+  <p class="hint">Search weather news using semantic search, or manage your stock watchlist below.</p>
 
+  <!-- Vector Search Section -->
   <div class="card">
+    <h2 style="font-size: 18px; font-weight: 700; margin-bottom: 8px;">Semantic News Search</h2>
+    <p class="hint" style="margin-bottom: 16px;">Enter a question or topic to find the most relevant weather news articles.</p>
+    
+    <form id="search-form">
+      <label for="search-query">Search query</label>
+      <input type="text" id="search-query" name="query" placeholder="What's the weather forecast for New York?" required>
+      <button type="submit">Search</button>
+    </form>
+
+    <div id="search-result"></div>
+    
+    <div id="search-results" class="search-results"></div>
+  </div>
+
+  <!-- Stock Watchlist Section -->
+  <div class="card">
+    <h2 style="font-size: 18px; font-weight: 700; margin-bottom: 8px;">Your Watchlist</h2>
+    <p class="hint" style="margin-bottom: 16px;">Enter a single ticker symbol to add it to your watchlist.</p>
+    
     <form id="stock-form">
       <label for="symbol">Ticker symbol</label>
       <input type="text" id="symbol" name="symbol" placeholder="AAPL" required>
@@ -264,6 +348,62 @@
     });
 
     loadWatchlist();
+    
+    // Vector search functionality
+    const searchForm = document.getElementById("search-form");
+    const searchResultEl = document.getElementById("search-result");
+    const searchResultsContainer = document.getElementById("search-results");
+    
+    searchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const query = document.getElementById("search-query").value;
+      searchResultEl.textContent = "Searching...";
+      searchResultsContainer.innerHTML = "";
+      
+      try {
+        const resp = await fetch("weather/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, limit: 5 }),
+        });
+        const data = await resp.json();
+        
+        if (!resp.ok) {
+          searchResultEl.textContent = "Error: " + (data.error || resp.statusText);
+          return;
+        }
+        
+        searchResultEl.textContent = "";
+        
+        if (!data.results || data.results.length === 0) {
+          searchResultsContainer.innerHTML = '<div class="no-results">No results found. Try a different query.</div>';
+          return;
+        }
+        
+        searchResultsContainer.innerHTML = "";
+        data.results.forEach((result) => {
+          const resultItem = document.createElement("div");
+          resultItem.className = "result-item";
+          
+          const headline = result.headline || "No headline";
+          const location = result.location || "Unknown location";
+          const effectiveAt = result.effective_at ? new Date(result.effective_at).toLocaleDateString() : "Unknown date";
+          const distance = result.distance ? result.distance.toFixed(4) : "N/A";
+          
+          let html = `
+            <div class="result-title">${headline}</div>
+            <div class="result-meta">${location} • ${effectiveAt}</div>
+            <div class="result-distance">Similarity score: ${distance}</div>
+          `;
+          
+          resultItem.innerHTML = html;
+          searchResultsContainer.appendChild(resultItem);
+        });
+        
+      } catch (err) {
+        searchResultEl.textContent = "Request failed: " + err;
+      }
+    });
   </script>
 </body>
 </html>
